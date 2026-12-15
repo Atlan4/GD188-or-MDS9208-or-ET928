@@ -1,4 +1,5 @@
-firmware v0.78
+firmware v0.79 Fixed: the key that wakes the meter from sleep no longer also runs its own function. Previously, waking the meter with AUTO, SAVE or BL (brightness) also opened the value memory, switched to AUTO range or changed the brightness. The key press that causes the wake-up is now ignored, and the meter returns to its last state as before.
+Changed: default Probe reset thresholds are now 100 pF (C), 50 digits (V,A) and 800 digits (V-AC). They apply only after the settings in the EEPROM are reset.
 
 An alternative firmware has been created for the above measuring devices.
 It has only been tested on GD188 and ET928.
