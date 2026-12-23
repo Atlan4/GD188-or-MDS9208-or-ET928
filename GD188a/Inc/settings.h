@@ -13,8 +13,8 @@
 
 #define SETTINGS_AUTO_OFF_MIN_MIN   1
 #define SETTINGS_AUTO_OFF_MIN_MAX   99
-#define SETTINGS_GEN_OFF_MAX        120     // generátor / osciloskop: 0 = OFF, krok 5 min
-#define SETTINGS_GEN_OFF_STEP       5
+#define SETTINGS_GEN_OFF_MAX        120     // generátor / osciloskop: 0 = OFF, krok 2 min
+#define SETTINGS_GEN_OFF_STEP       2
 #define SETTINGS_GEN_CAL_MAX        100     // +-10.0 % (krok 0.1 %)
 #define SETTINGS_LONG_PRESS_MIN     4       // 400 ms
 #define SETTINGS_LONG_PRESS_MAX     14      // 1400 ms
@@ -30,7 +30,7 @@ enum { HV_WARN_OFF = 0, HV_WARN_ON, HV_WARN_BEEP };
 // Probe reset prahy (index 0 = OFF)
 #define SETTINGS_PROBE_C_MAX        3       // OFF, 100, 200, 300 pF
 #define SETTINGS_PROBE_C_STEP_PF    100
-#define SETTINGS_PROBE_VA_MAX       5       // OFF, 10, 20, 30, 40, 50 digitov
+#define SETTINGS_PROBE_VA_MAX       9       // OFF, 10, 20, 30, 40, 50, 60, 70, 80 , 90 digitov
 #define SETTINGS_PROBE_VA_STEP      10
 #define SETTINGS_PROBE_VAC_MAX      7       // OFF, 200, 400 ... 1400 digitov
 #define SETTINGS_PROBE_VAC_STEP     200
