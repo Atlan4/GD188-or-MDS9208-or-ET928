@@ -114,8 +114,10 @@ static const char *const MEAS_LBL[MEAS_COUNT] = {      // na obrazovke (krátko)
 // Plochy meraní v mriežke
 #define PANEL_H    32                    // v0.67: panel všetkých meraní – 3 riadky po 10 px, dole v mriežke
 #define PANEL_Y0   (PY0 + PH - PANEL_H)
-#define ROW_H      13                    // riadok vybraných meraní, dole v mriežke
-#define ROW_Y      (PY0 + PH - ROW_H)
+// v0.81: vybrané merania dole v mriežke, písmo x1 (4 v riadku), x2 (2 v riadku), x3 (1 v riadku)
+#define ROW_PAD    3
+static const uint8_t ROW_COLS[4]  = { 4, 4, 2, 1 };      // index = veľkosť písma 1..3
+static const uint8_t ROW_PITCH[4] = { 10, 10, 17, 25 };  // výška riadku; najviac 2 riadky -> do 53 px (maska 64 bitov)
 #define MARK_Y0    28                    // pásik nad mriežkou: značka bodu spustenia (y 28..31)
 
 // --- Hardvérové kombinácie: index = delič * 3 + zosilnenie (0 = x1, 1 = x2, 2 = x4) ---
@@ -229,6 +231,7 @@ static char     meas_last[MEAS_COUNT][16];
 static int16_t  clip0 = Y_MIN, clip1 = Y_MAX;
 static bool     panel_force;
 static int16_t  pend_t, pend_b;          // v0.70: časť stĺpca stopy v priehľadnom paneli (kreslí PanelColumn)
+static uint8_t  meas_sz = 1;               // v0.81: písmo v ploche meraní (1..3), určí ApplyLayout
 static int16_t  reg_y0 = 999, reg_y1 = -1;   // plocha meraní v mriežke (riadok alebo panel)  // priehľadný panel: stopa prešla cez text / prekresliť všetko
 enum { PANEL_SOLID = 0, PANEL_TRANSP, PANEL_PLAIN };    // st.meas_panel   // zvislý rozsah kreslenia stopy (mimo plôch meraní)
 static uint8_t  meas_sel;                // kurzor v menu meraní
@@ -240,6 +243,24 @@ static uint16_t msg_col = LCD_ORANGE;
 // Posledný nakreslený obraz (STOP, uloženie do pamäte)
 static int64_t  frame_start;
 static bool     frame_valid;
+
+// v0.80: kópia zobrazeného živého obrazu. Po nakreslení sa hneď spustí ďalšie zachytenie do buf a SAVE / STOP
+// ho preruší v polovici -> v buf je začiatok nového a koniec starého signálu (skok) a poloha hrany neplatí.
+// WAVE MEMORY preto ukladá z kópie a pri STOP sa z nej buf obnoví. Kópia prežije aj OPEN uloženého priebehu.
+#define SNAP_MAX   1024u                 // bežné zachytenie má asi 600 vzoriek, dlhšie = okno okolo obrazovky
+static uint8_t  snap[SNAP_MAX], snap_mn[SNAP_MAX], snap_mx[SNAP_MAX];   // stred, pásmo Peak det
+static uint16_t snap_n;                  // 0 = nie je čo uložiť
+static uint16_t snap_s;                  // ako cap_s
+static uint32_t snap_q16;                // ako cap_q16
+static int64_t  snap_start, snap_anchor; // ako frame_start / frame_anchor, voči snap[0]
+static bool     snap_pk;                 // platí pásmo min / max
+static bool     snap_mv;                 // poloha mV
+static ScopeState_t snap_st;             // nastavenie, s ktorým bol obraz zachytený
+static bool     buf_dirty;               // buf už neobsahuje zobrazený živý obraz
+static uint8_t MeasCount(uint16_t mask);
+static void SnapCopy(void);
+static void SnapTake(void);
+static void FrameRestore(void);
 
 // ROLL
 #define ROLL_N  (PW - 1)
@@ -262,7 +283,7 @@ static bool     roll_redraw;             // nakresliť roll_view (aj pri čakan�
 // ---------------------------------------------------------------------------
 // v0.76: Interp / Peak det / View
 // ---------------------------------------------------------------------------
-static ScopeExt_t sx = { .interp = INTERP_SINC, .peak = 0, .view = VIEW_WAVE, .rsv = 0 };
+static ScopeExt_t sx = { .interp = INTERP_SINC, .peak = 0, .view = VIEW_WAVE, .meas_size = MSIZE_X1 };
 static const char *const INTERP_TXT[3] = { "LINE", "SIN(X)/X", "DOTS" };
 
 // v0.76: SIN(X)/X interpolácia – okno Lanczos (a = 4), 32 fáz x 8 odbočiek (vzorky i-3..i+4), Q14, súčet = 16384
@@ -365,8 +386,14 @@ static bool RollWanted(void);
 static uint8_t  wave_sel;
 static bool     wave_used[WAVE_SLOTS_N];
 static uint8_t  wave_open;               // v0.73: zobrazený uložený priebeh (číslo pamäte 1..10), 0 = živý obraz
+static bool     live_run;                // v0.80: pri OPEN bežalo zachytávanie (RUN)
 static ScopeState_t live_st;             // v0.74: živé nastavenie odložené pri OPEN (platí, kým wave_open != 0)
 static void LiveState(ScopeState_t *s);
+// v0.81: otvorený priebeh – s čím bol zachytený. st.vdiv_* a st.tb sú vtedy iba zobrazenie (F2 / F3).
+static uint8_t  wave_vd;                 // index rozsahu V/div
+static uint8_t  wave_tb;                 // index základne
+static uint32_t wave_q16;                // vzoriek na pixel pri tejto základni
+static uint16_t wave_s;                  // vzoriek na obrazovku pri tejto základni
 static void GridTags(void);
 static void WaveClose(void);
 static uint8_t  cal_sel;
@@ -399,8 +426,18 @@ static uint32_t RangeCpv(const VRange_t *r, bool m) {   // kódy ADC na 1 V x100
     return m ? cal.cpv[c % 3] * 10u : cal.cpv[c];
 }
 static int32_t RangeZero10(const VRange_t *r, bool m) { uint8_t c = r->combo; return m ? cal.zero_mv[c % 3] : cal.zero_v[c]; }
-static uint32_t CurCpv(void) { return RangeCpv(CurRange(), mv); }
-static int32_t Zero10(void) { return RangeZero10(CurRange(), mv); }
+// v0.81: rozsah, s ktorým boli zachytené údaje v buf (prevod kódu na napätie)
+static const VRange_t *DataRange(void) {
+    if (!wave_open) return CurRange();
+    return mv ? &VR_MV[wave_vd % N_VR_MV] : &VR_V[wave_vd % N_VR_V];
+}
+static uint32_t CurCpv(void) { return RangeCpv(DataRange(), mv); }
+static int32_t Zero10(void) { return RangeZero10(DataRange(), mv); }
+// Čas jednej vzorky v buf (ns); otvorený priebeh nezávisle od zobrazenej základne
+static float SampleNs(void) {
+    uint32_t q = wave_open ? wave_q16 : cap_q16;
+    return (float)TB[(wave_open ? wave_tb : st.tb) % N_TB].ns * 65536.0f / (25.0f * (float)(q ? q : 65536u));
+}
 
 // Popis V/div so sondou, napr. "500mV", "5V"
 static const char *VdivLabel(void) {
@@ -462,6 +499,11 @@ static int64_t OffQ16(uint32_t q16) {
 }
 // Poloha značky bodu spustenia na obrazovke (px); mimo 0..PW-1 = šípka na okraji
 static int16_t MarkX(void) {
+    if (wave_open) {                                        // v0.81: podľa skutočne zobrazenej časti
+        int64_t q = cap_q16 ? cap_q16 : 1u, d = frame_anchor - frame_start;
+        d = (d >= 0) ? (d + q / 2) / q : -((-d + q / 2) / q);
+        return (int16_t)(d < -1000 ? -1000 : d > 1000 ? 1000 : d);
+    }
     int32_t x = (int32_t)TPOS_PX[st.tpos % 3] - st.hpos - (rolling ? 0 : DelayPx());   // v0.69: ROLL bez Trig delay
     if (x < -1000) x = -1000;
     if (x > 1000) x = 1000;
@@ -561,6 +603,7 @@ void DMA2_Stream5_IRQHandler(void) {
 
 static void CaptureStart(void) {
     CaptureStop();
+    buf_dirty = true;                                       // v0.80: zobrazený obraz je odteraz iba v snap
     RCC->APB2ENR |= RCC_APB2ENR_TIM1EN | RCC_APB2ENR_TIM11EN;
     RCC->AHB1ENR |= RCC_AHB1ENR_DMA2EN;
     (void)RCC->APB2ENR;
@@ -785,6 +828,12 @@ static void DrawGrid(void) {
     GridTags();                          // v0.74: aj keď ešte nie je stopa (NORM / SINGLE čaká)
 }
 
+static uint8_t MeasCount(uint16_t mask) {
+    uint8_t c = 0;
+    for (uint8_t m = 0; m < MEAS_COUNT; m++) if (mask & (1u << m)) c++;
+    return c;
+}
+
 static int16_t OffsetPx(void) { return (int16_t)(st.offset * DIV_Y / 5); }
 
 static int16_t ClampMarkY(int32_t y) {
@@ -818,9 +867,10 @@ static void DrawMarkers(void) {
 }
 
 // Kód ADC (x256) -> y na displeji pre rozsah r, polohu m (mV) a posun stopy off (v0.73: aj pre náhľady)
-static int16_t CodeToYFor(int32_t c256, const VRange_t *r, bool m, int8_t off) {
+// v0.81: r = rozsah zachytenia, dmv = zobrazené mV na dielik (pri otvorenom priebehu môže byť iné)
+static int16_t CodeToYFor(int32_t c256, const VRange_t *r, bool m, int8_t off, uint32_t dmv) {
     int32_t zero256 = RangeZero10(r, m) * 256 / 10;
-    uint64_t cpd1000 = (uint64_t)RangeCpv(r, m) * r->mv / 1000u;      // kódy na dielik x1000
+    uint64_t cpd1000 = (uint64_t)RangeCpv(r, m) * dmv / 1000u;      // kódy na dielik x1000
     if (cpd1000 == 0) cpd1000 = 1;
     int64_t dy = (int64_t)(c256 - zero256) * DIV_Y * 1000 / (int64_t)(cpd1000 * 256u);
     int32_t y = YC - (int32_t)dy - (int32_t)(off * DIV_Y / 5);
@@ -828,7 +878,7 @@ static int16_t CodeToYFor(int32_t c256, const VRange_t *r, bool m, int8_t off) {
     if (y > Y_MAX) y = Y_MAX;
     return (int16_t)y;
 }
-static int16_t CodeToY(int32_t c256) { return CodeToYFor(c256, CurRange(), mv, st.offset); }
+static int16_t CodeToY(int32_t c256) { return CodeToYFor(c256, DataRange(), mv, st.offset, CurRange()->mv); }
 
 static void PanelColumn(uint16_t px, int16_t y0, int16_t y1, uint16_t ttop, uint16_t tbot);
 
@@ -914,9 +964,15 @@ static void DrawTrace(int64_t start_q16) {
     if (sx.view == VIEW_FFT) { DrawFft(s, cap_n, start_q16); return; }     // v0.76
     bool dots = (sx.interp == INTERP_DOTS);
     int16_t yp = 0, bt = 0, bb = 0;
+    bool gap = true;                                         // v0.81: pred pixelom nie je stopa
     uint32_t pps = 65536u / (cap_q16 ? cap_q16 : 1u);        // pixelov na vzorku (>= 1)
     for (uint32_t x = 0; x + 1u < PW; x++) {                  // posledný pixel je obrys
         int64_t pos = start_q16 + (int64_t)x * cap_q16;
+        if (wave_open && (pos < 0 || (pos >> 16) >= (int64_t)cap_n)) {   // v0.81: mimo uložených vzoriek nič
+            TraceColumn(x, 0, 0);
+            gap = true;
+            continue;
+        }
         if (pos < 0) pos = 0;
         uint32_t i = (uint32_t)(pos >> 16), f = (uint32_t)(pos & 0xFFFF);
         if (i + 1u >= cap_n) { i = cap_n - 2u; f = 65535u; }
@@ -943,10 +999,20 @@ static void DrawTrace(int64_t start_q16) {
             else if (dpx < 32768u)           { top = (uint16_t)y; bot = (uint16_t)y; }
         } else {
             int16_t y = CodeToY(InterpC256(s, i, f));
-            if (x == 0) yp = y;
-            top = (uint16_t)((y < yp) ? y : yp); bot = (uint16_t)((y < yp) ? yp : y);
+            if (gap) yp = y;
+            int16_t a = (y < yp) ? y : yp, b = (y < yp) ? yp : y;
             yp = y;
+            if (cap_q16 > 65536u) {                          // v0.81: stlačený uložený priebeh – všetky vzorky pixela
+                uint32_t e = (uint32_t)((pos + cap_q16) >> 16);
+                for (uint32_t k = i + 1u; k <= e && k < cap_n; k++) {
+                    yp = CodeToY((int32_t)s[k] * 256);
+                    if (yp < a) a = yp;
+                    if (yp > b) b = yp;
+                }
+            }
+            top = (uint16_t)a; bot = (uint16_t)b;
         }
+        gap = false;
         TraceColumn(x, top, bot);
     }
     have_prev = true;
@@ -1060,7 +1126,7 @@ static void DrawFft(const uint8_t *s, uint32_t cnt, int64_t start_q16) {
     float vfs = 4.0f * (float)CurRange()->mv / 1000.0f;
     int32_t r = (int32_t)(Db10(vfs * vfs * 0.5f) + 1000.0f);
     fft_ref = (int16_t)(((r + 9) / 10) * 10 - 1000);
-    float sample_ns = (float)TB[st.tb % N_TB].ns * 65536.0f / (25.0f * (float)(cap_q16 ? cap_q16 : 65536u));
+    float sample_ns = SampleNs();
     fft_span = 0.5e9f / sample_ns;
     fft_pk = -1.0f;
     if (!FftCompute(s + i0, n)) {
@@ -1118,6 +1184,15 @@ static void Measure(int64_t start_q16) {
     if (i0l < 0) i0l = 0;
     uint32_t i0 = (uint32_t)i0l;
     uint32_t cnt = cap_s;
+    if (wave_open && cap_s < wave_s) {
+        // v0.81: roztiahnutý uložený priebeh – merať z rovnako dlhého úseku ako pri uložení (okolo stredu obrazovky),
+        // inak by pri menej ako perióde na obrazovke zmizla frekvencia
+        int64_t c = start_q16 + (int64_t)(PW / 2) * ((int64_t)cap_q16 - (int64_t)wave_q16);
+        i0 = c > 0 ? (uint32_t)(c >> 16) : 0u;
+        cnt = wave_s;
+        if (i0 + cnt > cap_n) i0 = (cap_n > cnt) ? cap_n - cnt : 0u;
+    }
+    if (i0 >= cap_n) i0 = 0;
     if (i0 + cnt > cap_n) cnt = cap_n - i0;
     memset(&meas, 0, sizeof(meas));
     meas_have = true;
@@ -1126,7 +1201,7 @@ static void Measure(int64_t start_q16) {
 
     float k = 100000.0f / (float)CurCpv();                  // mV na (kód x10)
     float z = (float)Zero10();
-    float sample_ns = (float)TB[st.tb % N_TB].ns * 65536.0f / (25.0f * (float)cap_q16);
+    float sample_ns = SampleNs();
 
     uint8_t mn = 255, mx = 0;
     uint32_t sum = 0;
@@ -1243,7 +1318,16 @@ static void MeasValue(uint8_t m, char *b, size_t n) {
     }
 }
 
-// Plochy meraní: 0 nič, 1 riadok vybraných (dole), 2 panel všetkých (hore)
+// v0.81: písmo vybraných meraní. x3 iba do 2 hodnôt (inak x2), AUTO: 1 hodnota x3, 2 až 4 x2
+static uint8_t MeasFont(void) {
+    uint8_t n = MeasCount(st.meas_mask);
+    if (sx.meas_size == MSIZE_X1) return 1;
+    if (sx.meas_size == MSIZE_X3) return (n <= 2) ? 3 : 2;
+    if (sx.meas_size == MSIZE_AUTO) return (n <= 1) ? 3 : 2;
+    return 2;
+}
+
+// Plochy meraní: 0 nič, 1 vybrané merania (dole, 1 alebo 2 riadky), 2 panel všetkých (dole)
 static void ApplyLayout(void) {
     uint8_t want = st.meas_all ? 2u : (st.meas_show && st.meas_mask) ? 1u : 0u;
     if (want == layout) return;
@@ -1253,7 +1337,9 @@ static void ApplyLayout(void) {
     clip1 = Y_MAX;
     reg_y0 = 999; reg_y1 = -1;
     if (want) {                                              // merania dole v mriežke
-        reg_y0 = (want == 2) ? PANEL_Y0 : ROW_Y;
+        meas_sz = (want == 2) ? 1u : MeasFont();
+        uint8_t n = MeasCount(st.meas_mask), cols = ROW_COLS[meas_sz];
+        reg_y0 = (want == 2) ? PANEL_Y0 : (int16_t)(PY0 + PH - ROW_PAD - ((n + cols - 1u) / cols) * ROW_PITCH[meas_sz]);
         reg_y1 = Y_MAX;
         if (st.meas_panel == PANEL_SOLID) {
             LCD_FillRect(PX0 + 1, (uint16_t)reg_y0, PW - 1, (uint16_t)(reg_y1 - reg_y0 + 1), LCD_BLACK);
@@ -1284,6 +1370,13 @@ static void PanelPos(uint8_t m, uint16_t *x, uint16_t *y, uint8_t *w_chars) {
     if (w_chars) *w_chars = four ? 12u : 15u;
 }
 
+// v0.81: poloha k-teho vybraného merania podľa veľkosti písma (vždy 12 znakov: popis + hodnota)
+static void RowPos(uint8_t k, uint16_t *x, uint16_t *y) {
+    uint8_t cols = ROW_COLS[meas_sz];
+    *x = (uint16_t)(PX0 + 3 + (k % cols) * (PW / cols));
+    *y = (uint16_t)(reg_y0 + ROW_PAD + (k / cols) * ROW_PITCH[meas_sz]);
+}
+
 static void DrawMeasSlot(uint8_t m, uint16_t x, uint16_t y, uint8_t w_chars) {
     char v[16], t[24];
     MeasValue(m, v, sizeof(v));
@@ -1291,8 +1384,8 @@ static void DrawMeasSlot(uint8_t m, uint16_t x, uint16_t y, uint8_t w_chars) {
     snprintf(meas_last[m], sizeof(meas_last[m]), "%s", v);
     size_t ll = strlen(MEAS_LBL[m]);
     snprintf(t, sizeof(t), "%-*.*s", (int)(w_chars - ll - 1u), (int)(w_chars - ll - 1u), v);
-    LCD_DrawString(x, y, MEAS_LBL[m], LCD_LIGHTGREY, LCD_BLACK, 1);
-    LCD_DrawString((uint16_t)(x + (ll + 1u) * 6u), y, t, LCD_WHITE, LCD_BLACK, 1);
+    LCD_DrawString(x, y, MEAS_LBL[m], LCD_LIGHTGREY, LCD_BLACK, meas_sz);
+    LCD_DrawString((uint16_t)(x + (ll + 1u) * 6u * meas_sz), y, t, LCD_WHITE, LCD_BLACK, meas_sz);
 }
 
 static void DrawMeas(uint32_t now) {
@@ -1312,7 +1405,9 @@ static void DrawMeas(uint32_t now) {
         uint8_t k = 0;
         for (uint8_t m = 0; m < MEAS_COUNT && k < MEAS_MAX_SEL; m++) {
             if (!(st.meas_mask & (1u << m))) continue;
-            DrawMeasSlot(m, (uint16_t)(PX0 + 3 + k * 75u), (uint16_t)(ROW_Y + 3), 12);
+            uint16_t x, y;
+            RowPos(k, &x, &y);
+            DrawMeasSlot(m, x, y, 12);
             k++;
         }
     }
@@ -1329,26 +1424,31 @@ static bool MeasPos(uint8_t m, uint8_t *k, uint16_t *x, uint16_t *y, uint8_t *w)
         return true;
     }
     if (!(st.meas_mask & (1u << m)) || *k >= MEAS_MAX_SEL) return false;
-    *x = (uint16_t)(PX0 + 3 + *k * 75u);
-    *y = (uint16_t)(ROW_Y + 3);
+    RowPos(*k, x, y);
     *w = 12;
     (*k)++;
     return true;
 }
 
 // Stĺpec reťazca v stĺpci displeja px (bity = riadky od reg_y0), 0 = mimo textu
-static uint32_t StrColBits(const char *t, size_t len, uint16_t x, uint16_t y, uint16_t px) {
-    if (px < x || px >= x + len * 6u) return 0;
-    uint16_t dx = (uint16_t)(px - x);
+// v0.81: písmo meas_sz (1..3), maska 64 bitov (plocha do 53 riadkov)
+static uint64_t StrColBits(const char *t, size_t len, uint16_t x, uint16_t y, uint16_t px) {
+    if (px < x || px >= x + len * 6u * meas_sz) return 0;
+    uint16_t dx = (uint16_t)((px - x) / meas_sz);
     uint8_t col = (uint8_t)(dx % 6u);
     if (col >= 5u) return 0;
-    uint32_t line = LCD_FontColumn(t[dx / 6u], col);
+    uint32_t font = LCD_FontColumn(t[dx / 6u], col), line = font;
+    if (meas_sz > 1u) {
+        line = 0;
+        for (uint8_t i = 0; i < 8u; i++)
+            if (font & (1u << i)) line |= ((1u << meas_sz) - 1u) << (i * meas_sz);
+    }
     int16_t sh = (int16_t)(y - reg_y0);
-    return (sh >= 0) ? (line << sh) : (line >> -sh);
+    return (sh >= 0) ? ((uint64_t)line << sh) : (uint64_t)(line >> -sh);
 }
 
 // Masky textov v stĺpci px: popisy (sivé) a hodnoty (biele)
-static void PanelMasks(uint16_t px, uint32_t *lbl, uint32_t *val) {
+static void PanelMasks(uint16_t px, uint64_t *lbl, uint64_t *val) {
     *lbl = 0; *val = 0;
     if (px <= PX0 || px >= PX0 + PW) return;
     uint8_t k = 0;
@@ -1356,11 +1456,11 @@ static void PanelMasks(uint16_t px, uint32_t *lbl, uint32_t *val) {
         uint16_t x, y; uint8_t w;
         if (!MeasPos(m, &k, &x, &y, &w)) continue;
         size_t ll = strlen(MEAS_LBL[m]);
-        if (px + 1u < x || px > x + w * 6u) continue;            // mimo obdĺžnika merania
+        if (px + 1u < x || px > x + w * 6u * meas_sz) continue;            // mimo obdĺžnika merania
         *lbl |= StrColBits(MEAS_LBL[m], ll, x, y, px);
         size_t vl = strlen(meas_last[m]), vmax = (size_t)(w - ll - 1u);
         if (vl > vmax) vl = vmax;                                 // ako SOLID: hodnota v šírke stĺpca
-        *val |= StrColBits(meas_last[m], vl, (uint16_t)(x + (ll + 1u) * 6u), y, px);
+        *val |= StrColBits(meas_last[m], vl, (uint16_t)(x + (ll + 1u) * 6u * meas_sz), y, px);
     }
 }
 
@@ -1378,18 +1478,18 @@ static void PanelColumn(uint16_t px, int16_t y0, int16_t y1, uint16_t ttop, uint
     if (y0 < reg_y0) y0 = reg_y0;
     if (y1 > reg_y1) y1 = reg_y1;
     if (y0 > y1 || px <= PX0 || px >= PX0 + PW) return;
-    uint32_t l0, v0, lm, vm, lp, vp;
+    uint64_t l0, v0, lm, vm, lp, vp;
     PanelMasks(px, &l0, &v0);
-    uint32_t fg = l0 | v0, ol = 0;
+    uint64_t fg = l0 | v0, ol = 0;
     if (st.meas_panel == PANEL_TRANSP) {                       // obrys: okolie textu o 1 px
         PanelMasks((uint16_t)(px - 1u), &lm, &vm);
         PanelMasks((uint16_t)(px + 1u), &lp, &vp);
-        uint32_t n = lm | vm | fg | lp | vp;
+        uint64_t n = lm | vm | fg | lp | vp;
         ol = (n | (n << 1) | (n >> 1)) & ~fg;
     }
     LCD_SetAddressWindow(px, (uint16_t)y0, px, (uint16_t)y1);
     for (int16_t y = y0; y <= y1; y++) {
-        uint32_t bit = 1ul << (y - reg_y0);
+        uint64_t bit = 1ull << (y - reg_y0);
         uint16_t c;
         if (v0 & bit)       c = LCD_WHITE;
         else if (l0 & bit)  c = LCD_LIGHTGREY;
@@ -1432,8 +1532,8 @@ static void PanelRefresh(uint32_t now) {
         if (strcmp(v, meas_last[m]) == 0) continue;
         snprintf(meas_last[m], sizeof(meas_last[m]), "%s", v);
         // iba obdĺžnik tejto hodnoty (s obrysom), popis sa nemení
-        uint16_t vx = (uint16_t)(x + (strlen(MEAS_LBL[m]) + 1u) * 6u);
-        PanelArea((int16_t)(vx - 1), (int16_t)(x + w * 6u), (int16_t)(y - 1), (int16_t)(y + 8));
+        uint16_t vx = (uint16_t)(x + (strlen(MEAS_LBL[m]) + 1u) * 6u * meas_sz);
+        PanelArea((int16_t)(vx - 1), (int16_t)(x + w * 6u * meas_sz), (int16_t)(y - 1), (int16_t)(y + 8 * meas_sz));
     }
 }
 
@@ -1458,7 +1558,8 @@ static void DrawCells(uint32_t now) {
             DrawCell(0, "V/DIV", LCD_WHITE, LCD_BLACK);
             DrawCell(1, "TIME",  LCD_WHITE, LCD_BLACK);
             DrawCell(2, "TRIG",  LCD_WHITE, LCD_BLACK);
-            if (!run)              DrawCell(3, "STOP", LCD_WHITE,  LCD_RED);
+            if (wave_open)         DrawCell(3, "BACK", LCD_CYAN,   LCD_BLACK);   // v0.80: späť do WAVE MEMORY
+            else if (!run)         DrawCell(3, "STOP", LCD_WHITE,  LCD_RED);
             else if (Waiting(now)) DrawCell(3, "WAIT", LCD_BLACK,  LCD_ORANGE);
             else                   DrawCell(3, "RUN",  LCD_SEL_FG, LCD_SEL_BG);
             break;
@@ -1466,15 +1567,15 @@ static void DrawCells(uint32_t now) {
         // (držané F2 / F3 ďalej posúvajú stopu zvislo / vodorovne)
         case M_VDIV:
             DrawCell(0, "EXIT",  LCD_CYAN,  LCD_BLACK);
-            DrawCell(1, "SENS-", wave_open ? LCD_GREY : LCD_WHITE, LCD_BLACK);
-            DrawCell(2, "SENS+", wave_open ? LCD_GREY : LCD_WHITE, LCD_BLACK);
+            DrawCell(1, "SENS-", LCD_WHITE, LCD_BLACK);          // v0.81: aj pre uložený priebeh
+            DrawCell(2, "SENS+", LCD_WHITE, LCD_BLACK);
             if (wave_open) DrawCell(3, st.ac ? "AC" : "DC", LCD_GREY, LCD_BLACK);
             else           DrawCell(3, st.ac ? "AC" : "DC", st.ac ? LCD_ORANGE : LCD_GREEN, LCD_BLACK);
             break;
         case M_TIME:
             DrawCell(0, "EXIT",  LCD_CYAN,  LCD_BLACK);
-            DrawCell(1, "TIME-", wave_open ? LCD_GREY : LCD_WHITE, LCD_BLACK);
-            DrawCell(2, "TIME+", wave_open ? LCD_GREY : LCD_WHITE, LCD_BLACK);
+            DrawCell(1, "TIME-", LCD_WHITE, LCD_BLACK);          // v0.81: aj pre uložený priebeh
+            DrawCell(2, "TIME+", LCD_WHITE, LCD_BLACK);
             if (st.tb < TB_ROLL_MIN || wave_open) DrawCell(3, "ROLL", LCD_GREY, LCD_BLACK);
             else if (RollWanted())   DrawCell(3, "ROLL", LCD_SEL_FG, LCD_SEL_BG);
             else                     DrawCell(3, "ROLL", LCD_WHITE, LCD_BLACK);
@@ -1501,7 +1602,7 @@ static void DrawCells(uint32_t now) {
             DrawCell(0, "EXIT", LCD_CYAN,  LCD_BLACK);
             DrawCell(1, "DOWN", LCD_WHITE, LCD_BLACK);
             DrawCell(2, "UP",   LCD_WHITE, LCD_BLACK);
-            DrawCell(3, "ON/OFF", LCD_YELLOW, LCD_BLACK);
+            DrawCell(3, meas_sel == 0 ? "SIZE" : "ON/OFF", LCD_YELLOW, LCD_BLACK);
             break;
         default:   // M_SETUP
             DrawCell(0, "EXIT", LCD_CYAN, LCD_BLACK);
@@ -1594,19 +1695,14 @@ static void CloseSetup(void) {
 #define MM_COL_X1   162
 #define MM_ROW_Y    37
 #define MM_ROW_H    21
-
-static uint8_t MeasCount(uint16_t mask) {
-    uint8_t c = 0;
-    for (uint8_t m = 0; m < MEAS_COUNT; m++) if (mask & (1u << m)) c++;
-    return c;
-}
-
+static const char *const MSIZE_TXT[MSIZE_COUNT] = { "x1", "x2", "x3", "AUTO" };
+static int8_t mm_hint = -1;              // v0.81: zobrazená nápoveda (1 = Show, 0 = merania)
 static void DrawMeasMenu(void) {
     for (uint8_t i = 0; i < MEAS_ITEMS; i++) {
         bool on = (i == 0) ? (st.meas_show != 0) : ((st.meas_mask >> (i - 1)) & 1u);
         const char *name = (i == 0) ? "Show" : MEAS_NAME[i - 1];
         char key[16];
-        snprintf(key, sizeof(key), "%c%c%s", (i == meas_sel) ? '>' : ' ', on ? '1' : '0', name);
+        snprintf(key, sizeof(key), "%c%c%s", (i == meas_sel) ? '>' : ' ', !on ? '0' : (i == 0) ? '1' + sx.meas_size : '1', name);
         if (strcmp(key, meas_menu_last[i]) == 0) continue;
         snprintf(meas_menu_last[i], sizeof(meas_menu_last[i]), "%s", key);
         uint16_t x = (i < 6) ? MM_COL_X0 : MM_COL_X1;
@@ -1616,7 +1712,21 @@ static void DrawMeasMenu(void) {
         snprintf(nm, sizeof(nm), "%-6s", name);                // názvy rôznej dĺžky -> fajky v stĺpci
         LCD_DrawString(x, y, (i == meas_sel) ? ">" : " ", LCD_YELLOW, LCD_BLACK, 2);
         LCD_DrawString((uint16_t)(x + 12), y, nm, c, LCD_BLACK, 2);
-        LCD_DrawString((uint16_t)(x + 12 + 7 * 12), y, on ? CH_CHECK : " ", LCD_GREEN, LCD_BLACK, 2);
+        if (i == 0) {                                          // v0.81: Show = OFF alebo veľkosť písma
+            snprintf(nm, sizeof(nm), "%-4s", on ? MSIZE_TXT[sx.meas_size % MSIZE_COUNT] : "OFF");
+            LCD_DrawString((uint16_t)(x + 12 + 5 * 12), y, nm, on ? LCD_GREEN : LCD_GREY, LCD_BLACK, 2);
+        } else {
+            LCD_DrawString((uint16_t)(x + 12 + 7 * 12), y, on ? CH_CHECK : " ", LCD_GREEN, LCD_BLACK, 2);
+        }
+    }
+    int8_t h = (meas_sel == 0) ? 1 : 0;
+    if (h != mm_hint) {
+        mm_hint = h;
+        LCD_FillRect(2, SET_HINT_Y, 316, SET_HINT_STEP + 8, LCD_BLACK);
+        LCD_DrawString(10, SET_HINT_Y, h ? "F4 = size of the selected values on the scope." :
+                                           "F4 = on / off, up to 4 values.", LCD_LIGHTGREY, LCD_BLACK, 1);
+        LCD_DrawString(10, SET_HINT_Y + SET_HINT_STEP, h ? "x3: max 2 values. AUTO: 1 value x3, 2-4 x2." :
+                                           "Hold F3 on scope: selected > all > none.", LCD_LIGHTGREY, LCD_BLACK, 1);
     }
 }
 
@@ -1625,8 +1735,7 @@ static void OpenMeasMenu(void) {
     meas_sel = 0;
     memset(meas_menu_last, 0, sizeof(meas_menu_last));
     LCD_DrawFastHLine(0, SET_SEP_Y, 320, LCD_WHITE);
-    LCD_DrawString(10, SET_HINT_Y,                 "F4 = on / off. Show = row of up to 4 values.", LCD_LIGHTGREY, LCD_BLACK, 1);
-    LCD_DrawString(10, SET_HINT_Y + SET_HINT_STEP, "Hold F3 on scope: selected > all > none.", LCD_LIGHTGREY, LCD_BLACK, 1);
+    mm_hint = -1;
     DrawMeasMenu();
 }
 
@@ -1636,7 +1745,10 @@ static void MeasMenuKey(ButtonType_t ev, uint32_t now) {
     if (ev == BTN_F3) meas_sel = (uint8_t)((meas_sel + MEAS_ITEMS - 1u) % MEAS_ITEMS);
     if (ev == BTN_F4) {
         if (meas_sel == 0) {
-            st.meas_show = !st.meas_show;
+            // v0.81: OFF -> x1 -> x2 -> x3 -> AUTO -> OFF (veľkosť ostáva aj pri vypnutí dlhým F3)
+            if (!st.meas_show)                          { st.meas_show = 1; sx.meas_size = MSIZE_X1; }
+            else if (sx.meas_size + 1u < MSIZE_COUNT)   sx.meas_size++;
+            else                                        st.meas_show = 0;
         } else {
             uint16_t bit = (uint16_t)(1u << (meas_sel - 1u));
             if (st.meas_mask & bit)                          st.meas_mask &= (uint16_t)~bit;
@@ -1757,6 +1869,7 @@ static void PanelOpen(uint8_t m) {
 // Po zatvorení panelového menu: mriežka a pri STOP posledný obraz
 static void PanelClose(void) {
     menu = M_MAIN;
+    if (!run) FrameRestore();            // v0.80
     DrawGrid();
     ApplyLayout();
     if (!run && frame_valid && cap_n >= 2) Measure(frame_start);    // obraz nakreslí ApplyLayout
@@ -1839,7 +1952,7 @@ static bool SetupLoadFrom(uint16_t addr) {
     ScopeState_t t;
     memcpy(&t, raw + 2, sizeof(t));
     Scope_SetState(&t);
-    ScopeExt_t x = { .interp = INTERP_SINC, .peak = 0, .view = VIEW_WAVE, .rsv = 0 };
+    ScopeExt_t x = { .interp = INTERP_SINC, .peak = 0, .view = VIEW_WAVE, .meas_size = MSIZE_X1 };
     if (magic == SETUP2_MAGIC) memcpy(&x, raw + offsetof(ScopeSetupRec2_t, x), sizeof(x));
     Scope_SetExt(&x);
     return true;
@@ -2015,6 +2128,7 @@ static void OpenCal(void) {
     if (wave_open) SetRun(true);         // v0.73: kalibrácia prepíše zásobník -> po návrate živý obraz
     frame_valid = false;
     pk_valid = false;
+    snap_n = 0;                          // v0.80
     cal_sel = 0;
     cal_res = "";
     cal_popup = false;
@@ -2209,26 +2323,23 @@ static void WaveCellXY(uint8_t i, uint16_t *x, uint16_t *y) {
     *y = (uint16_t)(WC_Y0 + (i % 5u) * WC_DY);
 }
 
-// Rámik a riadok s textom (číslo pamäte, V/div, čas/div, väzba); vybraná bunka žltý rámik 2 px
+// Rámik a riadok s textom (číslo pamäte, V/div, čas/div, väzba). v0.82: vybraná bunka zelený rámik 1 px a oranžové
+// číslo (stopa je žltá, aby výber nesplýval), popis vždy biely
 static void WaveCellFrame(uint8_t i) {
     uint16_t x, y;
     WaveCellXY(i, &x, &y);
     bool sel = (i == wave_sel);
-    uint16_t c1 = sel ? LCD_YELLOW : LCD_GREY, c2 = sel ? LCD_YELLOW : LCD_BLACK;
+    uint16_t c1 = sel ? LCD_GREEN : LCD_GREY;
     LCD_DrawFastHLine(x, y, WC_W, c1);
     LCD_DrawFastHLine(x, (uint16_t)(y + WC_H - 1), WC_W, c1);
     LCD_DrawFastVLine(x, y, WC_H, c1);
     LCD_DrawFastVLine((uint16_t)(x + WC_W - 1), y, WC_H, c1);
-    LCD_DrawFastHLine((uint16_t)(x + 1), (uint16_t)(y + 1), WC_W - 2, c2);
-    LCD_DrawFastHLine((uint16_t)(x + 1), (uint16_t)(y + WC_H - 2), WC_W - 2, c2);
-    LCD_DrawFastVLine((uint16_t)(x + 1), (uint16_t)(y + 1), WC_H - 2, c2);
-    LCD_DrawFastVLine((uint16_t)(x + WC_W - 2), (uint16_t)(y + 1), WC_H - 2, c2);
     char n[4];
     snprintf(n, sizeof(n), "%2u", (unsigned)(i + 1u));
-    LCD_DrawString((uint16_t)(x + 4), (uint16_t)(y + 3), n, sel ? LCD_YELLOW : LCD_CYAN, LCD_BLACK, 1);
+    LCD_DrawString((uint16_t)(x + 4), (uint16_t)(y + 3), n, sel ? LCD_ORANGE : LCD_CYAN, LCD_BLACK, 1);
     char t[20];
     snprintf(t, sizeof(t), "%-19s", wave_used[i] ? wave_info[i] : "");
-    LCD_DrawString((uint16_t)(x + 22), (uint16_t)(y + 3), t, sel ? LCD_YELLOW : LCD_WHITE, LCD_BLACK, 1);
+    LCD_DrawString((uint16_t)(x + 22), (uint16_t)(y + 3), t, LCD_WHITE, LCD_BLACK, 1);
 }
 
 // Náhľad z wave_rec (práve prečítaná / uložená pamäť): obrazovka, ktorá bola pri uložení, zmenšená
@@ -2239,7 +2350,7 @@ static int16_t WaveSampleY(const WaveHdr_t *h, const uint8_t *s, uint32_t q16, u
     uint32_t k = (uint32_t)(pos >> 16), f = (uint32_t)(pos & 0xFFFF);
     if (k + 1u >= h->count) { k = h->count - 2u; f = 65535u; }
     int32_t c256 = (int32_t)s[k] * 256 + (((int32_t)s[k + 1] - (int32_t)s[k]) * (int32_t)f) / 256;
-    return CodeToYFor(c256, WaveRange(h), h->mv != 0, h->s.offset);
+    return CodeToYFor(c256, WaveRange(h), h->mv != 0, h->s.offset, WaveRange(h)->mv);
 }
 
 static void WaveCellWave(uint8_t i, uint8_t ws, const WaveHdr_t *h) {
@@ -2299,27 +2410,80 @@ static void OpenWave(void) {
     }
 }
 
+// v0.80: obraz z buf do kópie (celé zachytenie, dlhšie ako SNAP_MAX = okno okolo obrazovky)
+static void SnapCopy(void) {
+    if (!frame_valid || cap_n < 2) { snap_n = 0; return; }
+    uint32_t i0 = 0, n = cap_n;
+    if (n > SNAP_MAX) {
+        uint32_t first  = frame_start > 0 ? (uint32_t)(frame_start >> 16) : 0u;
+        uint32_t margin = (cap_s < SNAP_MAX) ? (SNAP_MAX - cap_s) / 2u : 0u;
+        i0 = (first > margin) ? first - margin : 0u;
+        if (i0 > n - SNAP_MAX) i0 = n - SNAP_MAX;
+        n = SNAP_MAX;
+    }
+    memcpy(snap, &buf[WARMUP + i0], n);
+    if (pk_valid) {
+        memcpy(snap_mn, PK_MN + i0, n);
+        memcpy(snap_mx, PK_MX + i0, n);
+    }
+    snap_pk     = pk_valid;
+    snap_n      = (uint16_t)n;
+    snap_s      = cap_s;
+    snap_q16    = cap_q16;
+    snap_start  = frame_start  - ((int64_t)i0 << 16);
+    snap_anchor = frame_anchor - ((int64_t)i0 << 16);
+}
+
+// Nový živý obraz práve nakreslený
+static void SnapTake(void) {
+    SnapCopy();
+    snap_st   = st;
+    snap_mv   = mv;
+    buf_dirty = false;
+}
+
+// STOP: v buf je rozbehnuté ďalšie zachytenie (alebo uložený priebeh) -> vrátiť zobrazený živý obraz
+static void FrameRestore(void) {
+    if (wave_open || !buf_dirty) return;
+    if (capturing) CaptureStop();
+    buf_dirty   = false;
+    frame_valid = (snap_n >= 2);
+    if (!frame_valid) return;
+    memcpy(&buf[WARMUP], snap, snap_n);
+    if (snap_pk) {
+        memcpy(PK_MN, snap_mn, snap_n);
+        memcpy(PK_MX, snap_mx, snap_n);
+    }
+    pk_valid     = snap_pk;
+    cap_n        = snap_n;
+    cap_s        = snap_s;
+    cap_q16      = snap_q16;
+    frame_start  = snap_start;
+    frame_anchor = snap_anchor;
+}
+
+// v0.80: ukladá sa vždy živý zachytený priebeh (kópia snap), aj keď je otvorený iný uložený
 static void WaveSave(uint8_t i) {
-    if (!frame_valid || cap_n < 2) { Msg("NO WAVEFORM", LCD_RED, 1500); Beep_Warning(); return; }
+    if (snap_n < 2) { Msg("NO WAVEFORM", LCD_RED, 1500); Beep_Warning(); return; }
     uint8_t *rec = wave_rec;
     WaveHdr_t h;
     memset(&h, 0, sizeof(h));
     // Okno do WAVE_MAX_SAMPLES vzoriek okolo zobrazenej obrazovky (aby sa dalo v pamäti posúvať)
-    int64_t fs = frame_start < 0 ? 0 : frame_start;
-    uint32_t sw = (uint32_t)(((uint64_t)(PW - 1) * cap_q16) >> 16) + 2u;
+    int64_t fs = snap_start < 0 ? 0 : snap_start;
+    uint32_t sw = (uint32_t)(((uint64_t)(PW - 1) * snap_q16) >> 16) + 2u;
     uint32_t first = (uint32_t)(fs >> 16);
     uint32_t margin = (WAVE_MAX_SAMPLES > sw) ? (uint32_t)(WAVE_MAX_SAMPLES - sw) / 2u : 0u;
     uint32_t i0 = (first > margin) ? first - margin : 0u;
-    if (i0 >= cap_n) i0 = 0;
-    uint32_t cnt = cap_n - i0;
+    if (i0 >= snap_n) i0 = 0;
+    uint32_t cnt = snap_n - i0;
     if (cnt > WAVE_MAX_SAMPLES) cnt = WAVE_MAX_SAMPLES;
     h.magic = WAVE_MAGIC;
-    h.s = st;
-    h.mv = mv;
+    h.s = snap_st;
+    h.mv = snap_mv;
     h.count = (uint16_t)cnt;
     h.disp = (uint32_t)(fs - ((int64_t)i0 << 16));
-    h.q16 = cap_q16;
-    memcpy(rec + sizeof(h), &buf[WARMUP + i0], cnt);
+    h.q16 = snap_q16;
+    memcpy(rec + sizeof(h), &snap[i0], cnt);
     memcpy(rec, &h, sizeof(h));
     h.crc = Crc16(rec + 4, sizeof(h) - 4u + cnt);
     memcpy(rec, &h, sizeof(h));
@@ -2344,7 +2508,8 @@ static void WaveLoad(uint8_t i) {
     if (ws != WS_OK)    { Msg("DATA ERROR", LCD_RED, 1500); Beep_Warning(); return; }
     if ((h.mv != 0) != mv) { Msg(h.mv ? "SAVED IN mV" : "SAVED IN V", LCD_ORANGE, 2000); Beep_Warning(); return; }
     // v0.74: živé nastavenie odložiť (iba pri prvom OPEN; pri OPEN ďalšej pamäte ostáva pôvodné živé)
-    if (!wave_open) live_st = st;
+    if (!wave_open) { live_st = st; live_run = run; }
+    buf_dirty = true;                                   // v0.80: živý obraz ostáva v snap
     // Nastavenie z pamäte (výber meraní ostáva), obraz ako STOP
     uint16_t mm = st.meas_mask; uint8_t ms = st.meas_show, ma = st.meas_all;
     ScopeState_t ls;
@@ -2358,14 +2523,17 @@ static void WaveLoad(uint8_t i) {
     cap_q16 = h.q16 ? h.q16 : 65536u;
     cap_s = (uint16_t)((((uint64_t)(PW - 1) * cap_q16) >> 16) + 2u);
     if (cap_s > cap_n) cap_s = cap_n;
+    wave_vd  = mv ? st.vdiv_mv : st.vdiv_v;             // v0.81: s čím bol zachytený (F2 / F3 menia iba zobrazenie)
+    wave_tb  = st.tb;
+    wave_q16 = cap_q16;
+    wave_s   = cap_s;
     frame_start = h.disp;
     frame_anchor = (int64_t)h.disp - OffQ16(cap_q16);   // posun ďalej od tejto polohy
     frame_valid = true;
     rolling = false;
     wave_open = (uint8_t)(i + 1u);                      // v0.73: oranžový rámik, "WAVE n", sivé funkcie
     title_last[0] = '\0';
-    ApplyHw();
-    PanelClose();
+    PanelClose();                                       // v0.81: bez ApplyHw – relé a vstup ostávajú na živom rozsahu
     static char m[20];
     snprintf(m, sizeof(m), "WAVE %u OPENED", (unsigned)(i + 1u));
     Msg(m, LCD_GREEN, 1500);
@@ -2437,7 +2605,12 @@ static void WaveClose(void) {
 
 static void WaveKey(ButtonType_t ev) {
     uint8_t old = wave_sel;
-    if (ev == BTN_F1)   { PanelClose(); return; }
+    if (ev == BTN_F1) {                                  // v0.80: EXIT = vždy živý obraz (RUN alebo STOP ako pred OPEN)
+        if (wave_open && live_run) SetRun(true);
+        else WaveRestoreLive();
+        PanelClose();
+        return;
+    }
     if (ev == BTN_F2)   wave_sel = (uint8_t)((wave_sel + WAVE_SLOTS - 1u) % WAVE_SLOTS);   // UP
     if (ev == BTN_F3)   wave_sel = (uint8_t)((wave_sel + 1u) % WAVE_SLOTS);                // DOWN
     if (ev == BTN_SAVE) WaveSave(wave_sel);
@@ -2528,6 +2701,7 @@ static void RollToBuf(void) {
     frame_start = 0;
     frame_anchor = -OffQ16(65536u);
     frame_valid = (c >= 2);
+    SnapTake();                                              // v0.80
 }
 
 static void DrawRoll(void) {
@@ -2675,6 +2849,7 @@ static void StepLevel(int dir) {
 static void SetRun(bool on) {
     if (on) WaveClose();                   // v0.73: RUN = späť z uloženého priebehu na živý obraz
     run = on;
+    if (!on) FrameRestore();               // v0.80: STOP = presne posledný zobrazený obraz
     if (on && rolling) RollArm();          // v0.69: NORM / SINGLE v ROLL znova čaká na hranu
     trig_seen = false;
     misses = 0;
@@ -2698,7 +2873,57 @@ static void StepTime(int dir) {
     Restart();
 }
 
+// v0.81: F2 / F3 pri otvorenom uloženom priebehu – mení sa iba zobrazenie, údaje v pamäti ani vstup nie
+static void WaveLimit(void) { Msg("ZOOM LIMIT", LCD_ORANGE, 1000); Beep_Warning(); }
+
+static uint32_t WaveScreen(uint32_t q16) { return (uint32_t)(((uint64_t)(PW - 1) * q16) >> 16) + 2u; }
+
+// Začiatok obrazovky v medziach údajov; kratší záznam ako obrazovka = do stredu
+static void WaveView(int64_t fs) {
+    int64_t smax = ((int64_t)cap_n << 16) - (int64_t)(PW - 1) * cap_q16;
+    if (smax < 0) fs = smax / 2;
+    else { if (fs > smax) fs = smax; if (fs < 0) fs = 0; }
+    frame_start = fs;
+    uint32_t s = WaveScreen(cap_q16);
+    cap_s = (uint16_t)(s < cap_n ? s : cap_n);
+    Measure(fs);
+    DrawGrid();                                             // nová značka; ApplyLayout obraz nakreslí
+}
+
+static void WaveStepSens(int dir) {
+    uint8_t *v = mv ? &st.vdiv_mv : &st.vdiv_v;
+    uint8_t n = mv ? N_VR_MV : N_VR_V;
+    if ((dir > 0 && *v == 0) || (dir < 0 && *v + 1u >= n)) { WaveLimit(); return; }
+    *v = (uint8_t)(*v - (dir > 0 ? 1 : -1));
+    DrawTrace(frame_start);
+}
+
+// Základňa okolo stredu obrazovky: roztiahnuť po asi 12 vzoriek na obrazovku, stlačiť po celý záznam
+static void WaveStepTime(int dir) {
+    if ((dir < 0 && st.tb == 0) || (dir > 0 && st.tb + 1u >= N_TB)) { WaveLimit(); return; }
+    uint8_t tb = (uint8_t)(st.tb + (dir > 0 ? 1 : -1));
+    uint64_t q = (uint64_t)wave_q16 * TB[tb].ns / TB[wave_tb % N_TB].ns;
+    if ((dir > 0 && WaveScreen(cap_q16) >= cap_n) || (dir < 0 && WaveScreen((uint32_t)q) < 12u)) { WaveLimit(); return; }
+    int64_t c = frame_start + (int64_t)(PW / 2) * cap_q16;
+    st.tb = tb;
+    cap_q16 = (uint32_t)q;
+    WaveView(c - (int64_t)(PW / 2) * cap_q16);
+}
+
+static void WaveStepHpos(int d) {
+    int64_t old = frame_start;
+    WaveView(frame_start + (int64_t)d * cap_q16);
+    if (frame_start == old) return;
+    static char m[20];
+    char v[14];
+    int32_t px = (int32_t)TPOS_PX[st.tpos % 3] - DelayPx() + (int32_t)((frame_start - frame_anchor) / (int64_t)cap_q16);
+    FmtSI(v, sizeof(v), (float)((double)px * (double)TB[st.tb % N_TB].ns / 25.0 * 1e-9), "s");
+    snprintf(m, sizeof(m), "POS %s%s", px > 0 ? "+" : "", v);
+    Msg(m, LCD_CYAN, 1000);
+}
+
 static void StepHpos(int d) {
+    if (wave_open) { WaveStepHpos(d); return; }             // v0.81
     int32_t h = st.hpos + d;
     if (h > HPOS_MAX) h = HPOS_MAX;
     if (h < -HPOS_MAX) h = -HPOS_MAX;
@@ -2715,6 +2940,7 @@ static void StepHpos(int d) {
         if (fs > smax) fs = smax;
         if (fs < 0) fs = 0;
         frame_start = fs;
+        SnapCopy(); snap_st.hpos = st.hpos;                 // v0.80: uloží sa posunutý obraz
         Measure(fs);
         DrawGrid();                                         // nová značka; ApplyLayout obraz nakreslí
     }
@@ -2738,6 +2964,7 @@ static ScopeAction_t Buttons(ButtonType_t ev, uint32_t now) {
             } else if (!PanelMenu()) {
                 Autoset();
                 Restart();
+                if (!run) FrameRestore();                     // v0.80: autoset prepísal buf
                 DrawGrid();
             }
         }
@@ -2792,7 +3019,8 @@ static ScopeAction_t Buttons(ButtonType_t ev, uint32_t now) {
 
     switch (menu) {
         case M_MAIN:
-            if (ev == BTN_F4) SetRun(!run);
+            if (ev == BTN_F4 && wave_open) OpenWave();         // v0.80: BACK = späť do WAVE MEMORY
+            else if (ev == BTN_F4) SetRun(!run);
             break;
 
         case M_MEAS:
@@ -2818,13 +3046,14 @@ static ScopeAction_t Buttons(ButtonType_t ev, uint32_t now) {
                         adj_rep = now + 120u;
                         if (adj_btn == BTN_F3 && st.offset <  20) st.offset++;
                         if (adj_btn == BTN_F2 && st.offset > -20) st.offset--;
-                        ClampLevel();
+                        if (!wave_open) ClampLevel();
+                        if (!run && !wave_open) snap_st.offset = st.offset;   // v0.80: uloží sa posunutý obraz
                         if (!run && !rolling && frame_valid && cap_n >= 2) DrawTrace(frame_start);   // v0.73: STOP / pamäť
                     }
                 } else {
                     adj_pending = false;
                     if (now - adj_tick < lp) {
-                        if (wave_open) Beep_Warning();       // v0.73: rozsah uloženého priebehu sa nemení
+                        if (wave_open) WaveStepSens(adj_btn == BTN_F3 ? +1 : -1);   // v0.81
                         else           StepSens(adj_btn == BTN_F3 ? +1 : -1);
                     }
                 }
@@ -2844,7 +3073,7 @@ static ScopeAction_t Buttons(ButtonType_t ev, uint32_t now) {
                 } else {
                     adj_pending = false;
                     if (now - adj_tick < lp) {
-                        if (wave_open) Beep_Warning();       // v0.73: základňa uloženého priebehu sa nemení
+                        if (wave_open) WaveStepTime(adj_btn == BTN_F3 ? +1 : -1);   // v0.81
                         else           StepTime(adj_btn == BTN_F3 ? +1 : -1);
                     }
                 }
@@ -2919,6 +3148,7 @@ void Scope_Open(bool mv_pos) {
     title_last[0] = '\0';
     rolling = false;
     frame_valid = false;
+    snap_n = 0;
     wave_open = 0;
     memset(last_cells, 0, sizeof(last_cells));
     hw_combo = hw_ac = hw_mv = 0xFF;
@@ -2982,6 +3212,7 @@ static void Process(uint32_t now) {
         Measure(start);
         frame_start = start;
         frame_valid = true;
+        SnapTake();                                       // v0.80
         if (st.mode == 2) {                               // SINGLE: zastaviť
             SetRun(false);
             trig_seen = true;
@@ -2999,6 +3230,7 @@ static void Process(uint32_t now) {
             frame_start = start;
             frame_anchor = start - cap_off;
             frame_valid = true;
+            SnapTake();                                       // v0.80
         }
     }
 }
@@ -3025,9 +3257,10 @@ ScopeAction_t Scope_Task(ButtonType_t ev, bool mv_pos) {
 
     if (MarkX() != grid_mark_x) DrawGrid();   // značka bodu spustenia (posun, oneskorenie, základňa)
     ApplyLayout();
-    ApplyHw();
+    if (!wave_open) ApplyHw();                // v0.81: uložený priebeh neprepína relé
     bool settled = (int32_t)(now - settle_until) >= 0;
-    bool want_roll = RollWanted() && !wave_open;   // v0.73: uložený priebeh z ROLL sa zobrazí ako STOP
+    // v0.73: uložený priebeh z ROLL sa zobrazí ako STOP; v0.80: aj zastavený ROLL po návrate z menu (obraz ostane)
+    bool want_roll = RollWanted() && !wave_open && (run || rolling);
     if (want_roll != rolling) {
         if (want_roll) RollBegin(); else RollEnd();
         DrawGrid();
@@ -3180,5 +3413,5 @@ void Scope_SetExt(const ScopeExt_t *x) {
     if (sx.interp > INTERP_DOTS) sx.interp = INTERP_SINC;
     if (sx.peak > 1)             sx.peak = 0;
     if (sx.view > VIEW_FFT)      sx.view = VIEW_WAVE;
-    sx.rsv = 0;
+    if (sx.meas_size >= MSIZE_COUNT) sx.meas_size = MSIZE_X1;   // v0.81
 }

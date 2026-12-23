@@ -196,7 +196,7 @@ static uint8_t BatCapDecode(uint8_t bc) {
     return (bc >= SETTINGS_BAT_CAP_MIN && bc <= SETTINGS_BAT_CAP_MAX) ? bc : defaults.battery_cap;
 }
 static uint8_t GenOffDecode(uint8_t go) {
-    return (go <= SETTINGS_GEN_OFF_MAX && go % SETTINGS_GEN_OFF_STEP == 0) ? go : defaults.gen_off_min;
+    return (go <= SETTINGS_GEN_OFF_MAX) ? go : defaults.gen_off_min;   // v0.80: aj hodnoty uložené pri kroku 5 min
 }
 static int8_t GenCalDecode(uint8_t gc) {
     return (gc >= 128u - SETTINGS_GEN_CAL_MAX && gc <= 128u + SETTINGS_GEN_CAL_MAX) ? (int8_t)((int)gc - 128) : 0;

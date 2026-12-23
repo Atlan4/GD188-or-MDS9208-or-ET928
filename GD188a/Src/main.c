@@ -1016,7 +1016,7 @@ typedef struct {
     uint8_t     gen_from_scope;
     GenParams_t gen;                    // nastavenie generátora vrátane výstupu ON/OFF
     ScopeState_t scope;                 // rozsahy osciloskopu
-    ScopeExt_t  scope_ext;              // v0.76: Interp / Peak det / View
+    ScopeExt_t  scope_ext;              // v0.76: Interp / Peak det / View, v0.81: veľkosť meraní
     uint32_t    sum;                    // kontrolný súčet cez predchádzajúce bajty
 } Resume_t;
 
@@ -1851,9 +1851,8 @@ int main(void)
   LCD_BL_SetBrightness(bl_level);
   if (resumed && resume_gen_on) Gen_SetOutput(true);    // mimo polohy V ho vypne prvé čítanie prepínača
 
-  //LCD_DrawString(10,  50, " Stastne a vesele Slavo    ", LCD_WHITE, LCD_BLACK, 2);
   LCD_DrawString(10, 100, "   MEAS CHIP BOOTED OK     ", LCD_GREEN, LCD_BLACK, 2);
-  LCD_DrawString(85, 200, "Firmware v0.79", LCD_YELLOW, LCD_BLACK, 2);
+  LCD_DrawString(85, 200, "Firmware v0.82", LCD_YELLOW, LCD_BLACK, 2);
   {   // Typ štartu, vodorovne v strede: veľký nadpis + menší popis
       const char *t1 = resumed ? "WAKE UP" : "POWER ON";
       const char *t2 = resumed ? "last state restored" : "saved settings loaded";

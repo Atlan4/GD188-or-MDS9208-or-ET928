@@ -2,14 +2,14 @@
  * menu.c
  *
  *  Menu nastavení (17 položiek, viditeľných 5, F2 NEXT posúva dokola). v0.78 poradie:
- *    Meter auto OFF:    xx:00   F3 -1 min, F4 +1 min (podržanie = opakovanie) – iba multimeter
- *    Gen/Scope OFF:     OFF, 05:00 .. 120:00 po 5 min – auto vypnutie v generátore a osciloskope
+ *    Meter auto OFF:    x:00    F3 -1 min, F4 +1 min (podržanie = opakovanie) – iba multimeter
+ *    Gen/Scope OFF:     OFF, 2:00 .. 120:00 po 2 min – auto vypnutie v generátore a osciloskope
  *    Auto reset time:   ON/OFF  tlačidlá a prepínač reštartujú odpočet. v0.78: OFF = odpočet sa
  *                       nereštartuje vôbec (ani Probe reset), 4 položky Probe sú sivé a kurzor ich
  *                       preskakuje; ich hodnoty ostávajú uložené a platia znova pri ON
  *    Probe Ω/dióda/pípak ON/OFF v Ω / dióde / pípaku prechod z OL na hodnotu reštartuje odpočet
  *    Probe C reset:     OFF, 100..300 pF – kapacita nad prahom reštartuje odpočet
- *    Probe V,A reset:   OFF, 10..50 digitov – DC V, DC mV, DC A, AC A
+ *    Probe V,A reset:   OFF, 10..90 digitov – DC V, DC mV, DC A, AC A
  *    Probe V-AC reset:  OFF, 200..1400 digitov – AC V, AC mV
  *    Quick R/D/C keys:  ON/OFF  v polohe Ω / dióda / pípak volia F2–F4 režim priamo (ikony)
  *    Diode beep:        ON/OFF  v0.78: v polohe dióda nepretržité pípanie pri úbytku < 0.05 V (skrat)
@@ -95,7 +95,7 @@ static const char *const hints[ITEM_COUNT][2] = {
     [ITEM_AUTO_RESET] = { "ON: every button press or rotary switch turn",
                           "restarts the countdown. OFF: no Probe reset." },
     [ITEM_GEN_OFF]    = { "Power off time in generator / oscilloscope",
-                          "(5 min steps). OFF = never, beep every 5 min." },
+                          "(2 min steps). OFF = never, beep every 5 min." },
     [ITEM_PROBE_OHM]  = { "ON: in R / diode / continuity mode, probe",
                           "contact (0L -> value) restarts the countdown." },
     [ITEM_PROBE_C]    = { "Capacitance above this value restarts the",
@@ -145,7 +145,7 @@ static void LineText(uint8_t item, char *buf, size_t n) {
     const char *label = "";
     switch (item) {
         case ITEM_AUTO_OFF:
-            label = "Meter auto OFF:";        snprintf(val, sizeof(val), "%02u:00", edit.auto_off_min); break;
+            label = "Meter auto OFF:";        snprintf(val, sizeof(val), "%u:00", edit.auto_off_min); break;
         case ITEM_AUTO_RESET:
             label = "Auto reset time:"; snprintf(val, sizeof(val), "%s", edit.auto_reset  ? "ON" : "OFF"); break;
         case ITEM_PROBE_OHM:
@@ -200,7 +200,7 @@ static void LineText(uint8_t item, char *buf, size_t n) {
         default:
             label = "Gen/Scope OFF:";
             if (edit.gen_off_min == 0) snprintf(val, sizeof(val), "OFF");
-            else                       snprintf(val, sizeof(val), "%02u:00", edit.gen_off_min);
+            else                       snprintf(val, sizeof(val), "%u:00", edit.gen_off_min);   // v0.80: bez úvodnej nuly
             break;
     }
     snprintf(buf, n, "%-17s%7s", label, val);
@@ -348,9 +348,13 @@ static void Adjust(ButtonType_t b) {
         case ITEM_PROBE_VA:   StepIdx(&edit.probe_va,  SETTINGS_PROBE_VA_MAX,  b); break;
         case ITEM_PROBE_VAC:  StepIdx(&edit.probe_vac, SETTINGS_PROBE_VAC_MAX, b); break;
         case ITEM_GEN_OFF:
-            if (b == BTN_F3 && edit.gen_off_min >= SETTINGS_GEN_OFF_STEP) edit.gen_off_min -= SETTINGS_GEN_OFF_STEP;
-            if (b == BTN_F4 && edit.gen_off_min + SETTINGS_GEN_OFF_STEP <= SETTINGS_GEN_OFF_MAX) edit.gen_off_min += SETTINGS_GEN_OFF_STEP;
+        {   // v0.80: hodnota mimo kroku (uložená pri kroku 5 min, napr. 15) -> na najbližší násobok kroku
+            uint8_t r = (uint8_t)(edit.gen_off_min % SETTINGS_GEN_OFF_STEP);
+            uint8_t dn = r ? r : SETTINGS_GEN_OFF_STEP, up = (uint8_t)(SETTINGS_GEN_OFF_STEP - r);
+            if (b == BTN_F3 && edit.gen_off_min >= dn) edit.gen_off_min -= dn;
+            if (b == BTN_F4 && edit.gen_off_min + up <= SETTINGS_GEN_OFF_MAX) edit.gen_off_min += up;
             break;
+        }
         default: break;
     }
 }
