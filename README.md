@@ -1,6 +1,10 @@
 firmware v0.79 
 Fixed: the key that wakes the meter from sleep no longer also runs its own function. Previously, waking the meter with AUTO, SAVE or BL (brightness) also opened the value memory, switched to AUTO range or changed the brightness. The key press that causes the wake-up is now ignored, and the meter returns to its last state as before.
-Changed: default Probe reset thresholds are now 100 pF (C), 50 digits (V,A) and 800 digits (V-AC). They apply only after the settings in the EEPROM are reset.
+Changed: default Probe reset thresholds are now 100 pF (C), 60 digits (V,A) and 800 digits (V-AC). They apply only after the settings in the EEPROM are reset.
+
+v0.80 Fixed jump and trigger position issues in saved waveforms and during STOP mode; F4 BACK and EXIT now return to the live view; SAVE captures the live waveform even after viewing a previously saved one; ROLL mode remains active after returning from the menu; menu time values ​​no longer include leading zeros; odd-numbered time settings disabled when Gen/Scope is OFF.
+
+v0.81 Added sizing options for selected measurements (Show: OFF/x1/x2/x3/AUTO); OPEN function now operates without relay switching; V/div and time settings can be adjusted while viewing a saved waveform.
 
 An alternative firmware has been created for the above measuring devices.
 It has only been tested on GD188 and ET928.
