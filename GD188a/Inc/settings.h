@@ -44,7 +44,7 @@ typedef struct {
     uint8_t probe_vac;      // AC V, AC mV: prah v digitoch displeja (index, 0 = OFF, x 200)
     bool    quick_rdc;      // ON = v polohe Ω / dióda / pípak volia F2–F4 režim priamo (ikony)
     uint8_t def_sub;        // predvolené režimy polôh (dlhé SAVE), bity viď SETTINGS_DEF_*
-    uint8_t gen_off_min;    // auto vypnutie v generátore / osciloskope (0 = OFF, 5..120 po 5 min)
+    uint8_t gen_off_min;    // auto vypnutie v generátore / osciloskope (0 = OFF, 2..120 po 2 min)
     // Posledné nastavenie generátora (indexy do zoznamov v gen.c); výstup ON/OFF sa neukladá
     uint8_t gen_wave;
     uint8_t gen_freq;

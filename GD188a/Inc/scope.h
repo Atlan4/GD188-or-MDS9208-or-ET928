@@ -19,7 +19,8 @@
  *    TRIG:         F1 EXIT, F2 LEVEL-, F3 LEVEL+ (držané = opakovanie), F4 hrana; AUTO krátko = režim
  *    AUTO krátko = autoset (mimo TRIG), AUTO dlho = odchod
  *    SAVE krátko = pamäte priebehov s náhľadmi 2 x 5 (F2 UP, F3 DOWN, F4 OPEN, SAVE = uložiť;
- *                  otvorený priebeh: oranžový rámik, "WAVE n", RUN = späť na živý obraz), SAVE dlho = posledné nastavenie do EEPROM
+ *                  otvorený priebeh: oranžový rámik, "WAVE n", v0.80: F4 BACK = späť do pamätí,
+ *                  EXIT z pamätí = živý obraz, SAVE = vždy živý zachytený priebeh), SAVE dlho = posledné nastavenie do EEPROM
  *    TIME F4 = ROLL (od 100 ms/div; nad 200 ms/div vždy); menu osciloskopu (2 stránky): Trig position, H-pos,
  *                  Trig delay, Meas panel, Interp, Peak det / View, Calibration, Test mode
  */
