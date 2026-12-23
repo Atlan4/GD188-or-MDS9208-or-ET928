@@ -1851,6 +1851,8 @@ int main(void)
   LCD_BL_SetBrightness(bl_level);
   if (resumed && resume_gen_on) Gen_SetOutput(true);    // mimo polohy V ho vypne prvé čítanie prepínača
 
+  //LCD_DrawString(10,  50, " Stastne a vesele Slavo    ", LCD_WHITE, LCD_BLACK, 2);
+  LCD_DrawString(10, 100, "   MEAS CHIP BOOTED OK     ", LCD_GREEN, LCD_BLACK, 2);
   LCD_DrawString(85, 200, "Firmware v0.79", LCD_YELLOW, LCD_BLACK, 2);
   {   // Typ štartu, vodorovne v strede: veľký nadpis + menší popis
       const char *t1 = resumed ? "WAKE UP" : "POWER ON";
